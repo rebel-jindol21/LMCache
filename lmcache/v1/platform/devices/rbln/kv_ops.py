@@ -311,8 +311,8 @@ def _mla_block_pairs(
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Pair every ``layer[block]`` with its token window in ``staged``.
 
-    Both sides are contiguous ``[BS, HS]`` views -- ``layer[block]`` of a
-    contiguous ``[NB, BS, HS]`` layer, and a token slice of one layer of the
+    Both sides are contiguous ``[BS, HS]`` views: the selected block of a
+    ``[NB, BS, HS]`` layer, and a token slice of one layer of the
     ``[L, B*BS, HS]`` staging buffer -- so each pair is one direct
     device-to-device copy.
 
@@ -344,7 +344,7 @@ def gather_blocks_to_chunk_mla(
     sequence has a CPU-fallback path behind it.
 
     Args:
-        paged_layers: Per-layer MLA KV tensors, each contiguous ``[NB, BS, HS]``.
+        paged_layers: MLA KV tensors shaped ``[NB, BS, HS]`` with dense blocks.
         block_ids: Blocks to gather, in chunk-token order.
         dst: Chunk shaped ``[L, T, HS]``. Only its leading
             ``len(block_ids) * BS`` tokens are written, so a trailing chunk
@@ -378,7 +378,7 @@ def scatter_chunk_to_blocks_mla(
     of device-to-device block copies fans it out into the paged layers.
 
     Args:
-        paged_layers: Per-layer MLA KV tensors, each contiguous ``[NB, BS, HS]``.
+        paged_layers: MLA KV tensors shaped ``[NB, BS, HS]`` with dense blocks.
         block_ids: Destination blocks, in chunk-token order.
         src: Chunk shaped ``[L, T, HS]``. Only the token windows the blocks
             map to are read, so a trailing chunk holding fewer blocks than it

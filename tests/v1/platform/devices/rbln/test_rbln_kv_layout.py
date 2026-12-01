@@ -225,3 +225,21 @@ def test_validate_mla_layers_rejects_a_non_contiguous_layer() -> None:
     permuted = torch.zeros(8, 4, 16).permute(1, 0, 2)  # still rank 3
     with pytest.raises(ValueError, match="contiguous"):
         validate_mla_layers([permuted])
+
+
+def test_validate_mla_layers_accepts_padding_between_blocks() -> None:
+    # First Party
+    from lmcache.v1.platform.devices.rbln.kv_layout import validate_mla_layers
+
+    backing = torch.zeros(4, 80)
+    layer = backing[:, 8:72].view(4, 4, 16)
+    assert validate_mla_layers([layer])[0] is layer
+
+
+def test_validate_mla_layers_rejects_overlapping_blocks() -> None:
+    # First Party
+    from lmcache.v1.platform.devices.rbln.kv_layout import validate_mla_layers
+
+    layer = torch.zeros(160).as_strided((4, 4, 16), (32, 16, 1))
+    with pytest.raises(ValueError, match="disjoint"):
+        validate_mla_layers([layer])
