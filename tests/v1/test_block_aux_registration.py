@@ -56,9 +56,15 @@ class AuxSpec:
     verify_only: bool = False
 
 
-def _connector(config, monkeypatch):
-    """A connector whose LMCache adapter records instead of sending."""
+def _connector(config, monkeypatch, defer=False):
+    """A connector whose LMCache adapter records instead of sending.
+
+    ``defer`` stands for a vLLM with the ``on_kv_cache_ready`` hook.
+    """
     connector = object.__new__(connector_module.LMCacheMPConnector)
+    connector._defer_kv_registration = defer
+    connector._pending_kv_caches = None
+    connector._kv_cache_ready = False
     connector._kv_cache_config = config
     connector._vllm_config = None
     connector._save_unfull_chunk = False
@@ -272,3 +278,23 @@ def test_aux_on_an_mla_owner_with_the_specs_of_a_later_vllm():
         dtype=torch.int8,
         tokens_per_state=16,
     )
+
+
+def test_deferred_registration_attaches_aux_at_readiness(monkeypatch):
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["a"], STATE)],
+    )
+    connector, adapter = _connector(config, monkeypatch, defer=True)
+    connector.register_block_aux_kv_caches({"aux": AuxSpec("a", (7,), torch.float32)})
+    connector.register_kv_caches(
+        {"a": torch.zeros(3, 2, 4), "aux": torch.zeros(3, 7), "verify": torch.zeros(3)}
+    )
+    adapter._send_register_kv_caches_request.assert_not_called()
+
+    connector.on_kv_cache_ready()
+
+    assert list(adapter.kv_caches) == ["a", "aux"]
+    assert [list(i.layer_indices) for i in adapter.engine_group_infos] == [[0], [1]]
+    adapter.start_heartbeat.assert_called_once()
