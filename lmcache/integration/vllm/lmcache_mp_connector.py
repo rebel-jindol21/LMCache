@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 import math
 import sys
@@ -58,6 +58,7 @@ import torch
 import zmq
 
 # First Party
+from lmcache.integration.vllm.block_aux import BlockAuxSpec, attach_block_aux_layers
 from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
 from lmcache.integration.vllm.kv_cache_group_edits import (
     apply_kv_cache_group_edits,
@@ -627,6 +628,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     # Tail block slots vLLM may relocate for one request; 0 means vLLM only
     # appends. The scheduler role sets it from the vLLM config.
     _mamba_relocation_window: int = 0
+    # Auxiliary regions the engine declared for transfer; None until it does.
+    _block_aux_specs: "dict[str, BlockAuxSpec] | None" = None
 
     def __init__(
         self,
@@ -1017,6 +1020,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         assert self._connector_metadata is not None
         return self._connector_metadata
 
+    def register_block_aux_kv_caches(self, specs: Mapping[str, BlockAuxSpec]) -> None:
+        """Declare per-block auxiliary caches to move with their owners' blocks.
+
+        Call before :meth:`register_kv_caches`. Each region listed here is
+        registered in its owner layer's group (see
+        :func:`~lmcache.integration.vllm.block_aux.attach_block_aux_layers`);
+        once this is called, registered caches outside every group, such as
+        regions not declared for transfer, are not registered.
+
+        Args:
+            specs: The regions by layer name.
+        """
+        self._block_aux_specs = dict(specs)
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """
         Initialize with the KV caches. Useful for pre-registering the
@@ -1033,6 +1050,21 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         kv_caches = apply_kv_cache_group_edits(
             kv_cache_config, kv_caches, layout_hints=layout_hints
         )
+        if self._block_aux_specs is not None:
+            if self._save_unfull_chunk:
+                # A region's bytes describe a whole block, not a token prefix.
+                raise ValueError(
+                    "Block auxiliary caches require lmcache.mp.save_unfull_chunk "
+                    "to be false"
+                )
+            if kv_cache_config is None:
+                raise ValueError(
+                    "Block auxiliary caches require a KV cache configuration"
+                )
+            # Local: a later registration starts again from vLLM's groups.
+            kv_cache_config, kv_caches = attach_block_aux_layers(
+                kv_cache_config, kv_caches, self._block_aux_specs
+            )
         engine_group_infos = create_engine_group_infos_from_vllm(
             kv_cache_config,
             kv_caches,

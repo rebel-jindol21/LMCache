@@ -40,6 +40,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Mapping
+from math import prod
 from typing import Any, TypeAlias
 
 # Third Party
@@ -246,6 +247,38 @@ def _synthetic_attention_page_view(
         storage_offset=int(base.storage_offset()),
     )
     return flat.reshape(num_blocks, 2, block_size, num_heads, head_size)
+
+
+def block_byte_rows(
+    tensor: torch.Tensor, block_shape: tuple[int, ...], dtype: torch.dtype
+) -> torch.Tensor | None:
+    """View a ``[#blocks, *block_shape]`` cache as ``[#blocks, 1, nbytes]`` int8.
+
+    One block's region becomes one opaque byte row, the layout LMCache moves as
+    a sliding-window-style page. A rank-one ``block_shape`` may arrive with a
+    trailing singleton (engines unsqueeze rank-two caches at registration).
+
+    Args:
+        tensor: The registered cache, one leading row per block.
+        block_shape: The shape of one block's region.
+        dtype: The region's element type.
+
+    Returns:
+        The byte-row view over the same storage, or ``None`` when the tensor's
+        dtype or per-block shape does not match, or a block's region is not
+        one dense run of bytes.
+    """
+    expected = tuple(block_shape)
+    actual = tuple(tensor.shape[1:])
+    if tensor.dtype != dtype or not (
+        actual == expected or (len(expected) == 1 and actual == (*expected, 1))
+    ):
+        return None
+    try:
+        return tensor.view(tensor.shape[0], 1, prod(expected)).view(torch.int8)
+    except RuntimeError:
+        # A block's region is not one dense run of bytes.
+        return None
 
 
 class KVCacheGroupEdit(ABC):
@@ -1136,8 +1169,49 @@ class _SubpagedAttentionContiguousPlaneViewEdit(KVCacheGroupEdit):
         return [k_plane.view(logical_shape), v_plane.view(logical_shape)]
 
 
+class _MambaByteRowStateEdit(KVCacheGroupEdit):
+    """View a single-tensor Mamba state as one byte row per block.
+
+    Some engines keep a Mamba layer's recurrent state as one tensor of
+    ``[#blocks, *shape]`` (one shape, one dtype in the spec) rather than the
+    ``[conv_state, ssm_state]`` pair the other Mamba rules expect. A block's
+    state is opaque to LMCache, so the edit exposes it as
+    ``[#blocks, 1, nbytes]`` int8 (see :func:`block_byte_rows`).
+    """
+
+    name = "mamba-byte-row-state"
+
+    def matches(
+        self,
+        spec: KVCacheSpec,
+        kv_cache: RegisteredKVCache,
+        kind: KVCacheSpecKind | None = None,
+    ) -> bool:
+        shapes = getattr(spec, "shapes", ())
+        dtypes = getattr(spec, "dtypes", ())
+        return (
+            _spec_kind(spec, kind) == KVCacheSpecKind.MAMBA
+            and isinstance(kv_cache, torch.Tensor)
+            and len(shapes) == 1
+            and len(dtypes) == 1
+            and block_byte_rows(kv_cache, tuple(shapes[0]), dtypes[0]) is not None
+        )
+
+    def apply(
+        self,
+        spec: KVCacheSpec,
+        kv_cache: RegisteredKVCache,
+        layout_hints: LayoutHints,
+    ) -> RegisteredKVCache:
+        assert isinstance(kv_cache, torch.Tensor)
+        view = block_byte_rows(kv_cache, tuple(spec.shapes[0]), spec.dtypes[0])
+        assert view is not None
+        return view
+
+
 # Rule registry, in match priority order.
 _EDITS: tuple[KVCacheGroupEdit, ...] = (
+    _MambaByteRowStateEdit(),
     _MambaUnifiedViewEdit(),
     _MambaPageViewEdit(),
     _MambaSlicePlaneEdit(),
