@@ -2,7 +2,7 @@
 """Registration of per-block auxiliary caches through LMCacheMPConnector."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from unittest.mock import Mock
 
 # Third Party
@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (  # noqa: E402
 from lmcache.integration.vllm import (  # noqa: E402
     lmcache_mp_connector as connector_module,
 )
+from lmcache.integration.vllm.block_aux import attach_block_aux_layers  # noqa: E402
 from lmcache.integration.vllm.vllm_multi_process_adapter import (  # noqa: E402
     LMCacheMPWorkerAdapter,
 )
@@ -32,6 +33,18 @@ STATE = MambaSpec(
     dtypes=(torch.float32,),
     mamba_cache_mode="align",
 )
+
+
+@dataclass(frozen=True)
+class ScratchSpec(MambaSpec):
+    """A state vLLM never prefix-caches, so LMCache never transfers its group."""
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+
+SCRATCH = ScratchSpec(**{k: getattr(STATE, k) for k in STATE.__dataclass_fields__})
 
 
 @dataclass(frozen=True)
@@ -164,20 +177,24 @@ def test_registration_without_aux_keeps_the_engine_order(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("stage_layers", "registers"),
-    [((["a"], [], ["c"]), False), ((["a"], ["b"], []), True)],
-    ids=["missing-middle-group", "missing-trailing-group"],
+    ("stage_groups", "registers"),
+    [
+        ([(["a"], STATE), ([], STATE), (["c"], STATE)], False),
+        ([(["a"], STATE), (["b"], STATE), ([], STATE)], True),
+        ([([], SCRATCH), (["b"], STATE)], True),
+    ],
+    ids=["missing-middle-group", "missing-trailing-group", "missing-scratch-group"],
 )
 def test_a_stage_with_aux_registers_only_a_prefix_of_engine_groups(
-    stage_layers, registers, monkeypatch
+    stage_groups, registers, monkeypatch
 ):
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(names, STATE) for names in stage_layers],
+        kv_cache_groups=[KVCacheGroupSpec(names, spec) for names, spec in stage_groups],
     )
     connector, adapter = _connector(config, monkeypatch)
-    caches = {name: torch.zeros(3, 2, 4) for names in stage_layers for name in names}
+    caches = {name: torch.zeros(3, 2, 4) for names, _ in stage_groups for name in names}
     connector.register_block_aux_kv_caches({})
 
     if registers:
@@ -187,3 +204,57 @@ def test_a_stage_with_aux_registers_only_a_prefix_of_engine_groups(
         with pytest.raises(ValueError, match="holds no layer of KV cache group 1"):
             connector.register_kv_caches(caches)
         adapter._send_register_kv_caches_request.assert_not_called()
+
+
+@dataclass(frozen=True)
+class SpecsGroup:
+    """A KV cache group as vLLM builds it after vllm-project/vllm#61452."""
+
+    kv_cache_specs: dict
+    manager_config: object = "full-attention"
+    prefix_cacheable: bool = True
+
+    @property
+    def layer_names(self) -> list[str]:
+        return list(self.kv_cache_specs)
+
+
+@dataclass(frozen=True)
+class MLAAttentionSpec61452:
+    """The MLA spec fields that describe a page after vllm-project/vllm#61452."""
+
+    block_size: int
+    num_kv_heads: int
+    head_size: int
+    dtype: torch.dtype
+    tokens_per_state: int = 1
+    page_size_padded: int | None = None
+    alignment: int | None = None
+    state_content_bytes: int | None = None
+    num_head_slots: int | None = None
+    kv_head_major_slots: bool = False
+
+
+MLAAttentionSpec61452.__name__ = "MLAAttentionSpec"
+
+
+def test_aux_on_an_mla_owner_with_the_specs_of_a_later_vllm():
+    owner = MLAAttentionSpec61452(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32, alignment=64
+    )
+    config = KVCacheConfig(
+        num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[SpecsGroup({"b": owner})]
+    )
+
+    config, views = attach_block_aux_layers(
+        config,
+        {"b": torch.zeros(3, 16, 8), "aux": torch.zeros(3, 7, dtype=torch.int16)},
+        {"aux": AuxSpec("b", (7,), torch.int16)},
+    )
+
+    (group,) = config.kv_cache_groups
+    assert list(views) == group.layer_names == ["b", "aux"]
+    assert group.kv_cache_specs["b"] is owner
+    assert group.kv_cache_specs["aux"] == replace(
+        owner, tokens_per_state=16, head_size=14, dtype=torch.int8, alignment=None
+    )

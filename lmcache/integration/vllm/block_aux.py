@@ -15,7 +15,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 # Third Party
@@ -34,6 +34,20 @@ from lmcache.integration.vllm.kv_cache_groups import (
 if TYPE_CHECKING:
     # Third Party
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+
+
+# MLA spec fields that describe the owner's physical page, with the values
+# that describe a dense byte row instead. vLLM releases carry different
+# subsets: ``storage_block_size`` before vllm-project/vllm#61452, the
+# alignment and slot fields after it.
+_MLA_PAGE_LAYOUT: dict[str, Any] = {
+    "page_size_padded": None,
+    "storage_block_size": None,
+    "alignment": None,
+    "state_content_bytes": None,
+    "num_head_slots": None,
+    "kv_head_major_slots": False,
+}
 
 
 def _is_mla_spec(spec: Any) -> bool:
@@ -69,14 +83,18 @@ def check_stage_holds_group_prefix(kv_cache_config: "KVCacheConfig") -> None:
         kv_cache_config: This stage's KV cache configuration.
 
     Raises:
-        ValueError: If an empty group precedes a non-empty, non-scratch one.
+        ValueError: If an empty group precedes a non-empty one, scratch groups
+            aside.
     """
     missing = None
     for index, group in enumerate(kv_cache_config.kv_cache_groups):
+        if is_scratch_group(group):
+            # Never transferred, so an empty one shifts no object group.
+            continue
         if not group.layer_names:
             if missing is None:
                 missing = index
-        elif missing is not None and not is_scratch_group(group):
+        elif missing is not None:
             raise ValueError(
                 f"This pipeline stage holds no layer of KV cache group {missing} "
                 f"but holds group {index}; LMCache would number this stage's "
@@ -163,14 +181,14 @@ def attach_block_aux_layers(
         views[name] = view
         if _is_mla_spec(owner_spec):
             # One byte row per logical block, independent of the owner's
-            # attention state count or physical page size.
+            # attention state count or physical page layout.
+            layout = {f.name for f in fields(owner_spec)} & _MLA_PAGE_LAYOUT.keys()
             owner_spec = replace(
                 owner_spec,
                 tokens_per_state=owner_spec.block_size,
                 head_size=view.shape[-1],
                 dtype=view.dtype,
-                page_size_padded=None,
-                storage_block_size=None,
+                **{name: _MLA_PAGE_LAYOUT[name] for name in layout},
             )
         additions[index][name] = owner_spec
 

@@ -1029,6 +1029,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         once this is called, registered caches outside every group, such as
         regions not declared for transfer, are not registered.
 
+        Under pipeline parallelism every stage must call this, with an empty
+        mapping if it holds no region: only a stage that calls it orders its
+        object groups by the KV cache config and rejects a group gap (see
+        :func:`~lmcache.integration.vllm.block_aux.check_stage_holds_group_prefix`),
+        so stages that differ would number their object groups differently.
+
         Args:
             specs: The regions by layer name.
         """
