@@ -2,7 +2,7 @@
 """Registration of per-block auxiliary caches through LMCacheMPConnector."""
 
 # Standard
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from unittest.mock import Mock
 
 # Third Party
@@ -239,8 +239,18 @@ MLAAttentionSpec61452.__name__ = "MLAAttentionSpec"
 
 
 def test_aux_on_an_mla_owner_with_the_specs_of_a_later_vllm():
+    # Every page layout field away from its default, so none can leak into
+    # the aux byte row.
     owner = MLAAttentionSpec61452(
-        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32, alignment=64
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+        page_size_padded=1024,
+        alignment=64,
+        state_content_bytes=512,
+        num_head_slots=2,
+        kv_head_major_slots=True,
     )
     config = KVCacheConfig(
         num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[SpecsGroup({"b": owner})]
@@ -255,6 +265,10 @@ def test_aux_on_an_mla_owner_with_the_specs_of_a_later_vllm():
     (group,) = config.kv_cache_groups
     assert list(views) == group.layer_names == ["b", "aux"]
     assert group.kv_cache_specs["b"] is owner
-    assert group.kv_cache_specs["aux"] == replace(
-        owner, tokens_per_state=16, head_size=14, dtype=torch.int8, alignment=None
+    assert group.kv_cache_specs["aux"] == MLAAttentionSpec61452(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=14,
+        dtype=torch.int8,
+        tokens_per_state=16,
     )
